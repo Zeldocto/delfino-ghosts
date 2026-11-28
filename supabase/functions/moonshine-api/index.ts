@@ -87,6 +87,7 @@ const storage: ObjectStore = {
   removeStaging: (paths) => staging.remove(paths),
   putArchive: (path, bytes) => archive.put(path, bytes),
   getArchive: (path) => archive.get(path),
+  getArchiveStream: async (path) => archive.getResponse?.(path) ?? null,
   removeArchive: (path) => archive.remove(path),
 }
 

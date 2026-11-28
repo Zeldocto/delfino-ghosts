@@ -46,6 +46,31 @@ async function uploadViaApi(app: App, token: string, bytes: Uint8Array, extra: R
   return { created, put, published, id }
 }
 
+function portableMsgt(): Buffer {
+  const wordArray = (...values: number[]) => {
+    const bytes = Buffer.alloc(values.length * 4)
+    values.forEach((value, i) => bytes.writeUInt32BE(value, 4 * i))
+    return bytes
+  }
+  const hash = (bytes: Uint8Array) =>
+    bytes.reduce((h, b) => Math.imul(h ^ b, 16777619) >>> 0, 2166136261)
+  const record = (kind: number, frame: number, body: Buffer) =>
+    Buffer.concat([wordArray(kind * 65536 + body.length, frame, 0), body])
+  const game = 0x474d534a, run = 0x40000001, flags = 0x21, scene = 0x500
+  const caps = 1 | 2 | (1 << 10) | (1 << 16) | (1 << 17) | (1 << 18)
+  const start = Buffer.alloc(960)
+  for (const [at, value] of [[0, 1], [4, 7], [8, scene], [28, 1], [32, 896], [48, game]])
+    start.writeUInt32BE(value, at)
+  const raw = Buffer.concat([record(22, 0, start), record(1, 0, Buffer.alloc(64)),
+    record(2, 1, Buffer.alloc(32)), record(28, 1, wordArray(1, flags))])
+  const header = wordArray(0x4d535452, 3, 64, game, 1, run, scene, caps, 0x80000,
+    flags, 0x50525631, 0, 0, 0, 0, 0)
+  header.writeUInt32BE(hash(header.subarray(0, 60)), 60)
+  const chunk = wordArray(run, 1, raw.length, hash(raw), 0, 1, 0, 0)
+  const footer = wordArray(0x444f4e45, run, 1, 96 + raw.length, caps, 0x4d535431, 120, 0)
+  return Buffer.concat([header, chunk, raw, footer])
+}
+
 async function setup() {
   const app = await createApp()
   await app.createUser(ALICE, 'alice')
@@ -123,6 +148,25 @@ test('website uploads are validated server-side before they are advertised', asy
   assert.equal(file.status, 302)
   assert.equal(file.headers.get('location'), entry.file.download_url)
   assert.equal((await app.request('GET', `/v1/ghosts/${bad.id}/file`)).status, 404)
+
+  const raw = new URL(entry.file.raw)
+  assert.equal(raw.pathname, '/functions/v1/moonshine-api/v1/ghosts/' + good.id + '/raw')
+  assert.notEqual(raw.origin, new URL(entry.file.download_url).origin)
+  const response = await app.handler(new Request(raw))
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('content-type'), 'application/octet-stream')
+  assert.equal(response.headers.get('location'), null)
+  const original = app.storage.archive.get(good.path)!
+  assert.equal(Number(response.headers.get('content-length')), original.length)
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), original)
+
+  const changed = new Uint8Array(original)
+  changed[changed.length - 1] ^= 1
+  app.storage.archive.set(good.path, changed)
+  assert.equal((await app.handler(new Request(raw))).status, 503)
+  app.storage.archive.delete(good.path)
+  assert.equal((await app.handler(new Request(raw))).status, 404)
+  app.storage.archive.set(good.path, original)
   assert.equal((await app.request('GET', `/v1/ghosts/${crypto.randomUUID()}`)).status, 404)
 })
 
@@ -330,7 +374,7 @@ test('device linking: denial, expiry, and rate limits', async () => {
   assert.equal((await app.request('POST', '/v1/device/token', { body: { device_code: expired.body.device_code } })).body.error.code, 'expired_token')
   assert.equal((await app.request('POST', '/v1/device/token', { body: { device_code: 'dgd_unknown' } })).body.error.code, 'invalid_grant')
   assert.equal((await app.request('POST', '/v1/device/token', { body: {} })).body.error.code, 'invalid_request')
-  assert.equal((await app.request('POST', '/v1/device/code', { body: { client_name: 'café' } })).status, 400)
+  assert.equal((await app.request('POST', '/v1/device/code', { body: { client_name: 'cafÃƒÂ©' } })).status, 400)
 
   // Ten starts per IP per 10 minutes; the eleventh is told when to retry.
   const ip = '198.51.100.20'
@@ -436,6 +480,63 @@ test('uploads require a valid device token', async () => {
     await assert.rejects(callAs(app.db, 'authenticated', ALICE, fn, args), /permission denied/, fn)
     await assert.rejects(callAs(app.db, 'anon', null, fn, args), /permission denied/, fn)
   }
+})
+
+test('device uploads preserve portable MSGT, TAS provenance and the website row', async () => {
+  const app = await setup()
+  const { access_token: token } = await app.linkDevice(ALICE)
+  const cap = await app.request('GET', '/v1/capabilities')
+  assert.deepEqual(cap.body.formats[1].versions, [3])
+  assert.equal(cap.body.formats[1].magic, 'MSTR')
+  const input = portableMsgt()
+  const result = await uploadViaApi(app, token, input, {
+    filename: 'pinna.smsghost', description: 'Practice run', tas_declared: false, user_id: BOB,
+  })
+  assert.equal(result.put.status, 200, JSON.stringify(result.put.body))
+  assert.equal(result.published?.status, 201, JSON.stringify(result.published?.body))
+  const id = result.published?.body.ghost.id
+  const stored = await app.db.query<{file_path: string; description: string; is_tas: boolean; time_ms: number}>(
+    'select file_path, description, is_tas, time_ms from public.ghosts where id = $1', [id])
+  assert.deepEqual(stored.rows, [{file_path: ALICE + '/' + id + '/pinna.msgt',
+    description: 'Practice run', is_tas: true, time_ms: 1001}])
+  assert.deepEqual(app.storage.archive.get(stored.rows[0].file_path), new Uint8Array(input))
+
+  const legacy = await app.request('GET', '/v1/ghosts?playable_on=jp')
+  assert.equal(legacy.body.catalogue_schema, 1)
+  assert.ok(!legacy.body.items.some((item: { id: string }) => item.id === id))
+  const modern = await app.request('GET', '/v1/ghosts?msgt=3&playable_on=jp&area=5&episode=0')
+  assert.equal(modern.status, 200, JSON.stringify(modern.body))
+  assert.equal(modern.body.catalogue_schema, 2)
+  assert.equal(modern.body.items.length, 1)
+  const entry = modern.body.items[0]
+  assert.deepEqual(entry.format, { magic: 'MSTR', version: 3 })
+  assert.equal(entry.timing.duration_qf, 120)
+  assert.equal(entry.timing.result_qf, null)
+  assert.equal(entry.file.sha256, await sha256Hex(input))
+  const raw = new URL(entry.file.raw)
+  assert.ok(raw.pathname.endsWith('/' + id + '/msgt'))
+  assert.notEqual(raw.origin, new URL(entry.file.download_url).origin)
+  const response = await app.handler(new Request(raw))
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('content-type'), 'application/octet-stream')
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array(input))
+  app.storage.archive.set(stored.rows[0].file_path, new Uint8Array(3))
+  assert.equal((await app.handler(new Request(raw))).status, 503)
+  app.storage.archive.set(stored.rows[0].file_path, new Uint8Array(input))
+  assert.equal((await app.request('GET', '/v1/ghosts?msgt=3&playable_on=pal')).body.items.length, 0)
+  assert.equal((await app.request('GET', '/v1/ghosts?msgt=4')).status, 400)
+  assert.equal((await app.request('GET', '/v1/ghosts/' + id + '/raw')).status, 404)
+  assert.equal((await app.request('GET', '/v1/ghosts')).body.total, 0)
+  const repeat = await app.request('POST', '/v1/uploads', {
+    token, body: {byte_length: input.length, sha256: await sha256Hex(input)},
+  })
+  assert.deepEqual([repeat.status, repeat.body.result, repeat.body.ghost.id], [200, 'already_published', id])
+
+  const corrupt = Buffer.from(input)
+  corrupt[101] ^= 0x80
+  const bad = await uploadViaApi(app, token, corrupt, {filename: 'pinna.msgt'})
+  assert.deepEqual([bad.put.status, bad.put.body.error.code, bad.published], [422, 'invalid_ghost', null])
+  assert.equal(app.storage.archive.size, 1)
 })
 
 test('upload happy path preserves bytes exactly and publishes under the token owner', async () => {

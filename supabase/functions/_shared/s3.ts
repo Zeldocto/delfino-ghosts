@@ -71,6 +71,7 @@ export interface PresignedPut {
 export interface S3Store {
   put(key: string, bytes: Uint8Array): Promise<void>
   get(key: string): Promise<Uint8Array | null>
+  getResponse?(key: string): Promise<Response | null>
   /** Object size in bytes, or null when the key does not exist. */
   head(key: string): Promise<number | null>
   /** Deleting a missing key is not an error. */
@@ -107,6 +108,16 @@ export function createS3(config: S3Config, Client: AwsClientClass, fetchImpl: ty
       })
       if (!res.ok) await failure(res, `PUT ${key}`)
       await res.body?.cancel()
+    },
+
+    async getResponse(key) {
+      const res = await send('GET', key, { redirect: 'error' })
+      if (res.status === 404) {
+        await res.body?.cancel()
+        return null
+      }
+      if (!res.ok) await failure(res, 'GET archive')
+      return res
     },
 
     async get(key) {

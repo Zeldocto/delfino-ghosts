@@ -12,6 +12,7 @@
  */
 import {
   MOONSHINE_MAX_FILE_BYTES,
+  VALIDATOR_MAX_FILE_SIZE,
   SUPPORTED_VERSIONS,
   VALIDATOR_ID,
   classifyGhost,
@@ -20,6 +21,7 @@ import {
   type ValidatedGhost,
 } from '../_shared/ghost_format.ts'
 import { safeFilename } from '../_shared/ghost_paths.ts'
+import { isMsgt, MsgtFormatError, MSGT_VALIDATOR_ID, MSGT_VERSION, validateMsgt } from '../_shared/msgt_format.ts'
 import { publicObjectUrl } from '../_shared/s3.ts'
 
 export { safeFilename }
@@ -50,6 +52,7 @@ export interface ObjectStore {
   removeStaging(paths: string[]): Promise<void>
   putArchive(path: string, bytes: Uint8Array): Promise<void>
   getArchive(path: string): Promise<Uint8Array | null>
+  getArchiveStream?(path: string): Promise<Response | null>
   removeArchive(path: string): Promise<void>
 }
 
@@ -121,7 +124,7 @@ export function splitRunLabel(label: string): { level: string | null; timeMs: nu
   let text = label.trim()
   const tasPrefix = /^TAS\b[\s:-]*/i.exec(text)
   if (tasPrefix) text = text.slice(tasPrefix[0].length)
-  const match = /^(.*?)\s*[-–—]\s*((?:\d+:)?(?:\d+:)?\d+(?:\.\d{1,3})?)$/.exec(text)
+  const match = /^(.*?)\s*[-â€“â€”]\s*((?:\d+:)?(?:\d+:)?\d+(?:\.\d{1,3})?)$/.exec(text)
   if (!match) return { level: null, timeMs: null, isTas: tasPrefix !== null }
   let total = 0
   for (const part of match[2].split(':')) total = total * 60 + Number(part)
@@ -189,7 +192,7 @@ export const ERRORS: Record<string, ErrorSpec> = {
   too_large:              { status: 413, retryable: false, message: `Ghosts offered to Moonshine are at most ${MOONSHINE_MAX_FILE_BYTES} bytes.` },
   length_mismatch:        { status: 422, retryable: true,  message: 'The body length differs from the byte_length declared for this upload. Resend the exact file.' },
   sha256_mismatch:        { status: 422, retryable: true,  message: 'The body does not match the sha256 declared for this upload. Resend the exact file.' },
-  invalid_ghost:          { status: 422, retryable: false, message: 'The file is not a valid canonical SGHF ghost.' },
+  invalid_ghost:          { status: 422, retryable: false, message: 'The file is not a valid canonical Moonshine ghost.' },
   unsupported_version:    { status: 422, retryable: false, message: 'The ghost format version is not supported by this service.' },
   unsupported_feature:    { status: 422, retryable: false, message: 'The ghost requires a format feature this service does not support.' },
   rate_limited:           { status: 429, retryable: true,  message: 'Too many requests. Wait `retry_after_s` seconds.' },
@@ -314,9 +317,14 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
 
   function decorateEntry(entry: Record<string, unknown>): Record<string, unknown> {
     const file = entry.file as Record<string, unknown>
+    const format = entry.format as { magic?: string; version?: number } | undefined
+    const trace = format?.magic === 'MSTR' && format.version === 3
+    const deviceUrl = (trace || format?.magic === 'SGHF') && typeof file.byte_length === 'number' &&
+      file.byte_length <= (trace ? MOONSHINE_MAX_FILE_BYTES : VALIDATOR_MAX_FILE_SIZE)
+      ? { raw: deps.apiBaseUrl + '/v1/ghosts/' + entry.id + (trace ? '/msgt' : '/raw') } : {}
     return {
       ...entry,
-      file: { ...file, download_url: archiveUrl(deps.archiveBaseUrl, file.path as string) },
+      file: { ...file, download_url: archiveUrl(deps.archiveBaseUrl, file.path as string), ...deviceUrl },
       page_url: `${deps.siteUrl}/ghost/${entry.id}`,
     }
   }
@@ -326,6 +334,49 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     if (!result) return null
     if (result.compatible) return decorateEntry(result.entry as Record<string, unknown>)
     return result
+  }
+
+  async function deviceGhostFile(ghost: Record<string, unknown>, trace = false): Promise<Response> {
+    const file = ghost.file as { path: string; byte_length: number; sha256: string; raw?: string } | undefined
+    const limit = trace ? MOONSHINE_MAX_FILE_BYTES : VALIDATOR_MAX_FILE_SIZE
+    if (!file?.raw || !Number.isSafeInteger(file.byte_length) ||
+        file.byte_length <= 0 || file.byte_length > limit) fail('not_found')
+    const headers = {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(file.byte_length),
+    }
+
+    if (trace && storage.getArchiveStream) {
+      let response: Response | null
+      try {
+        response = await storage.getArchiveStream(file.path)
+      } catch (err) {
+        log('device download: archive stream failed', err)
+        fail('storage_unavailable')
+      }
+      if (!response) fail('not_found')
+      if (response.status !== 200 || !response.body ||
+          response.headers.get('content-length') !== headers['Content-Length'] ||
+          response.headers.has('content-encoding')) {
+        await response.body?.cancel()
+        fail('storage_unavailable')
+      }
+      // The client verifies the indexed digest before committing its temporary file.
+      return new Response(response.body, { headers })
+    }
+
+    let bytes: Uint8Array | null
+    try {
+      bytes = await storage.getArchive(file.path)
+    } catch (err) {
+      log('device download: archive read failed', err)
+      fail('storage_unavailable')
+    }
+    if (!bytes) fail('not_found')
+    if (bytes.length !== file.byte_length || await sha256Hex(bytes) !== file.sha256) fail('storage_unavailable')
+
+    return new Response(bytes as Uint8Array<ArrayBuffer>, { headers })
   }
 
   // GET /v1/capabilities -------------------------------------------------------
@@ -350,6 +401,14 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
           upstream_spec: UPSTREAM_SPEC,
           unknown_versions: 'rejected (unsupported_version)',
           unknown_required_features: 'rejected (unsupported_feature)',
+        },
+        {
+          magic: 'MSTR',
+          extension: '.msgt',
+          versions: [MSGT_VERSION],
+          current_version: MSGT_VERSION,
+          validator: MSGT_VALIDATOR_ID,
+          archive_only: true,
         },
       ],
       limits: {
@@ -402,6 +461,9 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
   // GET /v1/ghosts ---------------------------------------------------------------
   async function listGhosts(url: URL): Promise<Response> {
     const q = url.searchParams
+    const mode = q.get('msgt')
+    if (mode !== null && mode !== '3') fail('invalid_parameter', { parameter: 'msgt' })
+    const trace = mode === '3'
     const int = (name: string, min: number, max: number): number | null => {
       const raw = q.get(name)
       if (raw === null || raw === '') return null
@@ -432,7 +494,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     }
     let page: Record<string, unknown>
     try {
-      page = (await db.rpc('moonshine_list_ghosts', args)) as Record<string, unknown>
+      page = (await db.rpc(trace ? 'moonshine_list_msgt' : 'moonshine_list_ghosts', args)) as Record<string, unknown>
     } catch (err) {
       if (err instanceof DbError && err.code === '22023') {
         const parameter = /^invalid_parameter: (\w+)$/.exec(err.message)?.[1]
@@ -443,7 +505,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     const items = (page.items as Record<string, unknown>[]).map(decorateEntry)
     return json(200, {
       api_version: API_VERSION,
-      catalogue_schema: CATALOGUE_SCHEMA,
+      catalogue_schema: trace ? 2 : CATALOGUE_SCHEMA,
       items,
       next_cursor: page.next_cursor ?? null,
       total: page.total,
@@ -683,8 +745,8 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     const sha = await sha256Hex(bytes)
     if (sha !== begin.sha256) fail('sha256_mismatch', { expected_sha256: begin.sha256, received_sha256: sha })
 
-    const outcome = classifyGhost(bytes)
-    if (!outcome.ghost) {
+    const outcome = classifyUpload(bytes)
+    if (outcome.code !== 'ok') {
       await db.rpc('moonshine_upload_finish_content', {
         p_user_id: auth.user_id, p_upload_id: id, p_valid: false, p_validation: null,
         p_error_code: outcome.code, p_detail: outcome.detail,
@@ -701,7 +763,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     const finished = check<{ upload: Record<string, unknown> }>(
       await db.rpc('moonshine_upload_finish_content', {
         p_user_id: auth.user_id, p_upload_id: id, p_valid: true,
-        p_validation: validationSummary(outcome.ghost), p_error_code: null, p_detail: null,
+        p_validation: outcome.validation, p_error_code: null, p_detail: null,
       }),
     )
     return json(200, uploadBody('validated', finished.upload))
@@ -720,6 +782,43 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       duration_qf: ghost.duration_qf,
       header_name: ghost.name,
       header_ghost_id: ghost.ghost_id,
+    }
+  }
+
+  function classifyUpload(bytes: Uint8Array) {
+    if (!isMsgt(bytes)) {
+      const outcome = classifyGhost(bytes)
+      if (!outcome.ghost) return { code: outcome.code === 'ok' ? 'invalid_ghost' as const : outcome.code, detail: outcome.detail }
+      const ghost = outcome.ghost
+      const label = splitRunLabel(ghost.name)
+      const profileTag = ghost.profile_name.toLowerCase().replace(/[^a-z0-9 _-]/g, '').trim().slice(0, 24)
+      return { code: 'ok' as const, validator: VALIDATOR_ID, validation: validationSummary(ghost),
+        fields: indexFields(ghost), extension: '.smsghost' as const, filename: ghost.portable_filename, name: ghost.name,
+        tags: profileTag ? [profileTag] : [], isTas: label.isTas || (ghost.run_flags & 0x20) !== 0,
+        level: label.level, timeMs: label.timeMs }
+    }
+    try {
+      const trace = validateMsgt(bytes)
+      const area = trace.scene >> 8, episode = trace.scene & 255
+      const courses: Partial<Record<number, string>> = {
+        1: 'Delfino Plaza', 2: 'Bianco Hills', 3: 'Ricco Harbor', 4: 'Gelato Beach',
+        5: 'Pinna Park', 6: 'Sirena Beach', 7: 'Hotel Delfino', 8: 'Pianta Village', 9: 'Noki Bay',
+        13: 'Pinna Park', 14: 'Casino Delfino', 47: 'Bianco 3 Secret',
+      }
+      const level = (courses[area] ?? ('Area ' + area.toString(16).padStart(2, '0').toUpperCase())) + ' ' + (episode + 1)
+      const duration = Math.floor(trace.durationQf * 1001 / 120)
+      const timeMs = duration > 0 && duration <= 86_400_000 ? duration : null
+      const fields = { format_version: MSGT_VERSION, run_flags: trace.runFlags, game_id: trace.gameId,
+        region: trace.region, route_area: area, route_episode: episode, duration_qf: trace.durationQf,
+        start_qf: 0, end_qf: trace.durationQf, sample_count: trace.frames, segment_count: trace.stages,
+        file_crc32: trace.checksum, header_ghost_id: trace.id }
+      return { code: 'ok' as const, validator: MSGT_VALIDATOR_ID,
+        validation: { validator: MSGT_VALIDATOR_ID, ...fields }, fields, extension: '.msgt' as const,
+        filename: 'g_' + trace.id + '.msgt', name: level,
+        tags: [], isTas: (trace.runFlags & 0x20) !== 0, level, timeMs }
+    } catch (err) {
+      if (!(err instanceof MsgtFormatError)) throw err
+      return { code: err.code, detail: err.message }
     }
   }
 
@@ -743,17 +842,13 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
     }
     if (!bytes) fail('content_missing')
     if ((await sha256Hex(bytes)) !== upload.sha256) fail('content_missing', {}, 'staged bytes changed')
-    const outcome = classifyGhost(bytes)
-    if (!outcome.ghost) fail('internal', {}, 'staged bytes no longer validate')
-    const ghost = outcome.ghost
+    const outcome = classifyUpload(bytes)
+    if (outcome.code !== 'ok') fail('internal', {}, 'staged bytes no longer validate')
 
-    const label = splitRunLabel(ghost.name)
-    const title = ((session.title as string | null) ?? ghost.name).slice(0, 100)
-    // Always .smsghost: the bytes just passed the SGHF validator, whatever the client named them.
-    const filename = safeFilename((session.filename as string | null) ?? ghost.portable_filename, '.smsghost')
-    const path = `${auth.user_id}/${session.ghost_id}/${filename}`
-    const profileTag = ghost.profile_name.toLowerCase().replace(/[^a-z0-9 _-]/g, '').trim().slice(0, 24)
-    const isTas = session.tas_declared === true || label.isTas || (ghost.run_flags & 0x20) !== 0
+    const title = ((session.title as string | null) ?? outcome.name).slice(0, 100)
+    const filename = safeFilename((session.filename as string | null) ?? outcome.filename, outcome.extension)
+    const path = [auth.user_id, session.ghost_id, filename].join('/')
+    const isTas = session.tas_declared === true || outcome.isTas
 
     try {
       await storage.putArchive(path, bytes)
@@ -767,13 +862,13 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       p_upload_id: id,
       p_file_path: path,
       p_title: title,
-      p_level: label.level,
-      p_time_ms: label.timeMs,
+      p_level: outcome.level,
+      p_time_ms: outcome.timeMs,
       p_is_tas: isTas,
-      p_tags: profileTag ? [profileTag] : [],
+      p_tags: outcome.tags,
       p_filename: filename,
-      p_validator: VALIDATOR_ID,
-      p_fields: indexFields(ghost),
+      p_validator: outcome.validator,
+      p_fields: outcome.fields,
     })) as Record<string, unknown>
 
     if (typeof result.error === 'string' || result.object_unused) {
@@ -830,7 +925,7 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
       allow('GET')
       return listGhosts(url)
     }
-    if ((m = /^\/v1\/ghosts\/([^/]+)(\/file|\/index)?$/.exec(path))) {
+    if ((m = /^\/v1\/ghosts\/([^/]+)(\/file|\/index|\/raw|\/msgt)?$/.exec(path))) {
       if (!UUID_RE.test(m[1])) fail('not_found')
       const id = m[1].toLowerCase()
       if (m[2] === '/index') {
@@ -838,8 +933,14 @@ export function createHandler(deps: Deps): (req: Request) => Promise<Response> {
         return indexGhost(req, id, url.searchParams.get('force') === '1')
       }
       allow('GET')
+      if (m[2] === '/msgt') {
+        const ghost = (await db.rpc('moonshine_get_msgt', { p_id: id })) as Record<string, unknown> | null
+        if (!ghost) fail('not_found')
+        return deviceGhostFile(decorateEntry(ghost), true)
+      }
       const ghost = await ghostResponse(id)
       if (!ghost) fail('not_found')
+      if (m[2] === '/raw') return deviceGhostFile(ghost)
       if (m[2] === '/file') {
         if (!ghost.file) fail('not_found', { compatible: false, status: ghost.status })
         const location = (ghost.file as Record<string, string>).download_url

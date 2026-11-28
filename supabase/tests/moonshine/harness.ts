@@ -32,6 +32,8 @@ export const MIGRATIONS = [
   'migrations/0017_index_force_validator.sql',
   'migrations/0018_moderation.sql',
   'migrations/0019_msgt_extension.sql',
+  'migrations/0020_msgt_device_upload.sql',
+  'migrations/0021_msgt_device_download.sql',
 ]
 
 // Grants Supabase gives its roles that the plain stubs do not.
@@ -114,6 +116,13 @@ export class MemoryStore implements ObjectStore {
   }
   async getArchive(path: string) {
     return this.archive.get(path) ?? null
+  }
+  async getArchiveStream(path: string) {
+    const data = this.archive.get(path)
+    if (!data) return null
+    return new Response(data as Uint8Array<ArrayBuffer>, {
+      headers: { 'content-length': String(data.length) },
+    })
   }
   async removeArchive(path: string) {
     this.archive.delete(path)
